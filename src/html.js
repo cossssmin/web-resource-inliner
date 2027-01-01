@@ -4,23 +4,67 @@ var path = require( "path" );
 var { htmlUnescape } = require( "escape-goat" );
 var inline = require( "./util" );
 var css = require( "./css" );
+var { findTags, getAttributes, removeAttributes } = require( "./tags" );
 
 module.exports = function( options, callback )
 {
     var settings = Object.assign( {}, inline.defaults, options );
 
-    function replaceInlineAttribute( string )
+    var content = settings.fileContent;
+    var tags = findTags( content, settings.inlineAttribute );
+    var tasks = [];
+    var edits = [];
+
+    var inlineAttributeRegex = new RegExp( `^(?:${ settings.inlineAttribute })(?:-ignore)?$`, "i" );
+    var inlineAttributeIgnoreRegex = new RegExp( `^(?:${ settings.inlineAttribute })-ignore$`, "i" );
+
+    var isInlineAttribute = ( attribute ) => inlineAttributeRegex.test( attribute.name );
+    var isIgnoreAttribute = ( attribute ) => inlineAttributeIgnoreRegex.test( attribute.name );
+
+    // Tags of each element, which is the same with and without the inline attribute
+    var elements = new Map();
+
+    tags.forEach( function( tag )
     {
-        return string
-            .replace( new RegExp( " " + settings.inlineAttribute + "-ignore" + inline.attrValueExpression, "gi" ), "" )
-            .replace( new RegExp( " " + settings.inlineAttribute + inline.attrValueExpression, "gi" ), "" );
+        tag.text = removeAttributes( content, tag, tag.attributes.filter( isInlineAttribute ) );
+        tag.element = tag.text + content.slice( tag.end, tag.elementEnd );
+        if( !elements.has( tag.element ) )
+        {
+            elements.set( tag.element, [] );
+        }
+        elements.get( tag.element ).push( tag );
+    } );
+
+    // Identical elements are all replaced, also when only one has the inline attribute
+    function addEdits( element, text )
+    {
+        ( elements.get( element ) || [] ).forEach( function( tag )
+        {
+            // In a comment or an element like <textarea>, what comes after its end would turn into markup
+            if( !tag.closes || text.search( tag.closes ) === -1 )
+            {
+                edits.push( { start: tag.start, end: getEnd( tag ), text: text } );
+            }
+        } );
+        elements.delete( element );
+    }
+
+    function getEnd( tag )
+    {
+        var closeRegex = /<\/\s*use>/iy;
+        closeRegex.lastIndex = tag.end;
+        return /^use$/i.test( tag.name ) && closeRegex.test( content ) ? closeRegex.lastIndex : tag.elementEnd || tag.end;
+    }
+
+    function openTag( name, tag, replacedRegex )
+    {
+        var attrs = getAttributes( content, tag, ( attribute ) => isInlineAttribute( attribute ) || attribute.isQuoted && replacedRegex.test( attribute.name ) );
+        return "<" + name + ( attrs ? " " + attrs : "" );
     }
 
     var replaceScript = function( callback )
     {
         var args = this;
-
-        args.element = replaceInlineAttribute( args.element );
 
         inline.getTextReplacement( args.src, settings, function( err, content )
         {
@@ -40,11 +84,9 @@ module.exports = function( options, callback )
                 {
                     return callback( null );
                 }
-                var html = content.toString();
-                html = html.replace( /<\/script>/gmi, "<\\/script>" );
-                html = "<script" + ( args.attrs ? " " + args.attrs : "" ) + ">\n" + html + "\n</script>";
-                var re = new RegExp( inline.escapeSpecialChars( args.element ), "g" );
-                result = result.replace( re, () => html );
+                var html = escapeScriptEnd( content.toString() );
+                html = openTag( "script", args.tag, /^(?:src|language|type)$/i ) + ">\n" + html + "\n</script>";
+                addEdits( args.tag.element, html );
                 return callback( null );
             };
 
@@ -59,8 +101,6 @@ module.exports = function( options, callback )
     var replaceLink = function( callback )
     {
         var args = this;
-
-        args.element = replaceInlineAttribute( args.element );
 
         inline.getTextReplacement( args.src, settings, function( err, content )
         {
@@ -92,12 +132,10 @@ module.exports = function( options, callback )
                     {
                         return callback( err );
                     }
-                    var html = content.toString();
-                    html = html.replace( /<\/script>/gmi, "<\\/script>" );
+                    var html = escapeScriptEnd( content.toString() );
                     html = html.replace( /<\/(?=style)/gi, "<\\/" ); // Would close the <style> tag
-                    html = "<style" + ( args.attrs ? " " + args.attrs : "" ) + ">\n" + html.replace( /\/\*[\s]*--[\s]*>*/gm, "/* - ->" ) + "\n</style>";
-                    var re = new RegExp( inline.escapeSpecialChars( args.element ), "g" );
-                    result = result.replace( re, () => html );
+                    html = openTag( "style", args.tag, /^(?:href|rel)$/ ) + ">\n" + html.replace( /\/\*[\s]*--[\s]*>*/gm, "/* - ->" ) + "\n</style>";
+                    addEdits( args.tag.element, html );
                     return callback( null );
                 } );
             };
@@ -114,8 +152,6 @@ module.exports = function( options, callback )
     {
         var args = this;
 
-        args.element = replaceInlineAttribute( args.element );
-
         inline.getFileReplacement( args.src, settings, function( err, datauriContent )
         {
             if( err )
@@ -128,9 +164,7 @@ module.exports = function( options, callback )
             }
             // Remote servers control the MIME type, so it can contain anything
             const src = String( datauriContent ).replace( /"/g, "&quot;" ).replace( /</g, "&lt;" );
-            var html = "<img" + ( args.attrs ? " " + args.attrs : "" ) + " src=\"" + src + "\" />";
-            var re = new RegExp( inline.escapeSpecialChars( args.element ), "g" );
-            result = result.replace( re, () => html );
+            addEdits( args.tag.element, openTag( "img", args.tag, /^(?:src|language|type)$/i ) + " src=\"" + src + "\" />" );
             return callback( null );
         } );
     };
@@ -139,15 +173,13 @@ module.exports = function( options, callback )
     {
         var args = this;
 
-        args.element = replaceInlineAttribute( args.element );
-
-        inline.getTextReplacement( args.src, settings, function( err, content )
+        inline.getTextReplacement( args.src, settings, function( err, svgContent )
         {
             if( err )
             {
                 return inline.handleReplaceErr( err, args.src, settings.strict, callback );
             }
-            if( !content || typeof( args.limit ) === "number" && content.length > args.limit * 1000 )
+            if( !svgContent || typeof( args.limit ) === "number" && svgContent.length > args.limit * 1000 )
             {
                 return callback( null );
             }
@@ -165,106 +197,43 @@ module.exports = function( options, callback )
                     var svg = htmlparser.DomUtils.getElements( { id: args.id }, dom );
                     if( svg.length )
                     {
-                        var use = htmlparser.DomUtils.getInnerHTML( svg[ 0 ] );
-                        var re = new RegExp( inline.escapeSpecialChars( args.element ), "g" );
-                        result = result.replace( re, () => use );
+                        addEdits( args.tag.element, htmlparser.DomUtils.getInnerHTML( svg[ 0 ] ) );
                     }
 
                     return callback( null );
                 },{ normalizeWhitespace: true } );
                 var parser = new htmlparser.Parser( handler, { xmlMode: true } );
-                parser.write( content.toString() );
+                parser.write( svgContent.toString() );
                 parser.end();
             } ).catch( callback );
         } );
     };
 
-    var result = settings.fileContent;
-    var tasks = [];
-    var found;
-
-    var inlineAttributeRegex = new RegExp( settings.inlineAttribute, "i" );
-    var inlineAttributeIgnoreRegex = new RegExp( settings.inlineAttribute + "-ignore", "i" );
-    var relStylesheetAttributeIgnoreRegex = new RegExp( "stylesheet", "i" );
-
-    var scriptRegex = /<script\b[^>]+?\bsrc\s*=\s*("|')([\s\S]+?)\1[\s\S]*?>[\s\w\S]*?(?=<\/script>)<\/script>/gi;
-    while( ( found = scriptRegex.exec( result ) ) !== null )
+    function addTasks( nameRegex, limit, getSource, replace )
     {
-        if( !inlineAttributeIgnoreRegex.test( found[ 0 ] ) &&
-            ( settings.scripts || inlineAttributeRegex.test( found[ 0 ] ) ) )
+        tags.forEach( function( tag )
         {
-            var src = htmlUnescape( found[ 2 ] ).trim();
-            if ( src && src.indexOf( "#" ) !== 0 )
+            if( nameRegex.test( tag.name ) && !tag.attributes.some( isIgnoreAttribute ) && ( limit || tag.attributes.some( isInlineAttribute ) ) )
             {
-                tasks.push( replaceScript.bind(
+                var source = getSource( tag );
+                if( source && source.src && source.src.indexOf( "#" ) !== 0 )
                 {
-                    element: found[ 0 ],
-                    src: src,
-                    attrs: inline.getAttrs( found[ 0 ], settings ),
-                    limit: settings.scripts
-                } ) );
+                    tasks.push( replace.bind( { tag: tag, src: source.src, id: source.id, limit: limit } ) );
+                }
             }
-        }
+        } );
     }
 
-    var linkRegex = /<link\b[\s\S]+?\bhref\s*=\s*("|')([\s\S]*?)\1[\s\S]*?>/gm;
-    while( ( found = linkRegex.exec( result ) ) !== null )
+    addTasks( /^script$/i, settings.scripts, ( tag ) => tag.elementEnd && getUrl( tag, /^src$/i ), replaceScript );
+    addTasks( /^link$/, settings.links, ( tag ) => /stylesheet/i.test( content.slice( tag.start, tag.end ) ) && getUrl( tag, /^href$/ ), replaceLink );
+    addTasks( /^img$/, settings.images, ( tag ) => getUrl( tag, /^src$/ ), replaceImg );
+    addTasks( /^use$/i, settings.svgs, getSvgUrl, replaceSvg );
+
+    function getResult()
     {
-        if( !inlineAttributeIgnoreRegex.test( found[ 0 ] ) &&
-            relStylesheetAttributeIgnoreRegex.test( found[ 0 ] ) &&
-            ( settings.links || inlineAttributeRegex.test( found[ 0 ] ) ) )
-        {
-            var src = htmlUnescape( found[ 2 ] ).trim();
-            if ( src && src.indexOf( "#" ) !== 0 )
-            {
-                tasks.push( replaceLink.bind(
-                {
-                    element: found[ 0 ],
-                    src: src,
-                    attrs: inline.getAttrs( found[ 0 ], settings ),
-                    limit: settings.links
-                } ) );
-            }
-        }
+        // These come after the replacement of the same tag, so they only apply if there is none
+        return inline.applyEdits( content, edits.concat( tags ) );
     }
-
-    var imgRegex = /<img\b[\s\S]+?\bsrc\s*=\s*("|')([\s\S]*?)\1[\s\S]*?>/gm;
-    while( ( found = imgRegex.exec( result ) ) !== null )
-    {
-        if( !inlineAttributeIgnoreRegex.test( found[ 0 ] ) &&
-            ( settings.images || inlineAttributeRegex.test( found[ 0 ] ) ) )
-        {
-            var src = htmlUnescape( found[ 2 ] ).trim();
-            if ( src && src.indexOf( "#" ) !== 0 ) {
-                tasks.push( replaceImg.bind(
-                {
-                    element: found[ 0 ],
-                    src: src,
-                    attrs: inline.getAttrs( found[ 0 ], settings ),
-                    limit: settings.images
-                } ) );
-            }
-        }
-    }
-
-    var svgRegex = /<use\b[\s\S]+?\bxlink:href\s*=\s*("|')([\s\S]+?)#([^"'\s]*)("|')\s*\/?>(<\/\s*use>)?/gi;
-    while( ( found = svgRegex.exec( result ) ) !== null )
-    {
-        if( !inlineAttributeIgnoreRegex.test( found[ 0 ] ) &&
-            ( settings.svgs || inlineAttributeRegex.test( found[ 0 ] ) ) )
-        {
-            tasks.push( replaceSvg.bind(
-            {
-                element: found[ 0 ],
-                src: htmlUnescape( found[ 2 ] ).trim(),
-                attrs: inline.getAttrs( found[ 0 ], settings ),
-                limit: settings.svgs,
-                id: htmlUnescape( found[ 3 ] ).trim()
-            } ) );
-        }
-    }
-
-    result = replaceInlineAttribute( result );
 
     var promises = tasks.map( function( fn )
     {
@@ -284,9 +253,27 @@ module.exports = function( options, callback )
     Promise.all( promises )
         .then( function()
         {
-            callback( null, result );
+            callback( null, getResult() );
         }, function( error )
         {
-            callback( error, result );
+            callback( error, getResult() );
         } );
 };
+
+function getUrl( tag, nameRegex )
+{
+    var found = tag.attributes.find( ( attribute ) => nameRegex.test( attribute.name ) );
+    return found && found.isQuoted ? { src: htmlUnescape( found.value ).trim() } : null;
+}
+
+function getSvgUrl( tag )
+{
+    var last = tag.attributes[ tag.attributes.length - 1 ];
+    var href = last && last.isQuoted && /^xlink:href$/i.test( last.name ) && last.value.match( /^([^"'#]+)#([^"'\s]*)$/ );
+    return href ? { src: htmlUnescape( href[ 1 ] ).trim(), id: htmlUnescape( href[ 2 ] ).trim() } : null;
+}
+
+function escapeScriptEnd( content )
+{
+    return content.replace( /<\/(?=script)/gi, "<\\/" ); // Would close the <script> tag
+}

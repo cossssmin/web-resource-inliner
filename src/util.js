@@ -25,8 +25,6 @@ util.defaults = {
     linkTransform: undefined
 };
 
-util.attrValueExpression = "(=[\"']([^\"']+?)[\"'])?";
-
 /**
  * Escape special regex characters of a particular string
  *
@@ -74,29 +72,29 @@ util.isBase64Path = function( url )
     return /^'?data.*base64/.test( url );
 };
 
-util.getAttrs = function( tagMarkup, settings )
+/**
+ * Replace parts of a string in a single pass. Skips edits inside a part that
+ * was already replaced.
+ *
+ * @param  {String} content - string to edit
+ * @param  {Array} edits - { start, end, text } objects
+ * @return {String} edited content
+ */
+util.applyEdits = function( content, edits )
 {
-    var tag = tagMarkup.match( /^<[^\W>]*/ );
-    if( tag )
-    {
-        tag = tag[ 0 ];
-        var attrs = tagMarkup
-            .replace( /(<[\s\S]*?(?=\>))([\s\S]*?(?=\<\/))(<\/[\w\W]>)?/gm, "$1>$3" )
-            .replace( /^<[^\s>]*/, "" )
-            .replace( /\/?>/, "" )
-            .replace( />?\s?<\/[^>]*>$/, "" )
-            .replace( new RegExp( settings.inlineAttribute + "-ignore" + util.attrValueExpression, "gi" ), "" )
-            .replace( new RegExp( settings.inlineAttribute + util.attrValueExpression, "gi" ), "" );
+    var result = "";
+    var position = 0;
 
-        if( tag === "<script" || tag === "<img" )
+    edits.sort( ( a, b ) => a.start - b.start ).forEach( function( edit )
+    {
+        if( edit.start >= position )
         {
-            return attrs.replace( /(src|language|type)=["'][^"']*["']/gi, "" ).trim();
+            result += content.slice( position, edit.start ) + edit.text;
+            position = edit.end;
         }
-        else if( tag === "<link" )
-        {
-            return attrs.replace( /(href|rel)=["'][^"']*["']/g, "" ).trim();
-        }
-    }
+    } );
+
+    return result + content.slice( position );
 };
 
 function defaultRequestResource( requestOptions, callback )

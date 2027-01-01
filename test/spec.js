@@ -618,6 +618,204 @@ describe( "html", function()
     } );
 } );
 
+describe( "attribute boundaries", () =>
+{
+    const resources = {
+        "a.png": "data:x",
+        "spaces.png": "data:x, onerror=alert(1) y",
+        "comment.png": "data:image/png--><img onerror=alert(1)>;base64,AAAA",
+        "a.js": "var a;",
+        "ends.js": "'</script ></SCRIPT/></script\n>'",
+        "comment.js": "a-->b",
+        "a.css": "a{}"
+    };
+
+    const run = ( fileContent, options ) => new Promise( ( resolve, reject ) => inline.html( {
+        relativeTo: "http://example.com/",
+        requestResource: ( { uri }, callback ) => callback( null, resources[ uri.split( "/" ).pop() ] ),
+        fileContent,
+        ...options
+    }, ( err, result ) => err ? reject( err ) : resolve( result ) ) );
+
+    const img = '<img src="a.png">';
+    const inlinedImg = '<img src="data:x" />';
+    const script = '<script src="a.js"></script>';
+    const inlinedScript = "<script>\nvar a;\n</script>";
+
+    const unchanged = {
+        "the inline attribute in other values": `<a name="x data-inline='b" target=" onmouseover=alert(1) y">t</a>`,
+        "the ignore attribute in other values": `<a name="x data-inline-ignore='b" target=" onmouseover=alert(1) y">t</a>`,
+        "the inline attribute in text": '<p title="use data-inline here">a data-inline b</p>',
+        "names that only start with the inline attribute": '<p data-inline-block data-inlined="1">t</p>',
+        "tags in attribute values": `<p title="<img src='spaces.png'><script src='a.js'></script><link rel='stylesheet' href='a.css'>">t</p>`,
+        "tags in the attribute values of end tags": `<p>t</p title="<img src='spaces.png'>">`,
+        "tags in a name": "<p <img src='spaces.png'>",
+        "tags that are never closed": '<a title="<img src=\'spaces.png\'>',
+        "tags after one that is never closed": `<a title="x> ${ img }`,
+        "elements with a name that starts like one that can be inlined": '<img-zoom src="a.png"></img-zoom><link-card href="a.css" rel="stylesheet"></link-card>',
+        "end tags": '</img src="a.png">',
+        "urls without quotes": "<img src=a.png>",
+        "tags with malformed attribute names": `<a b data-inline="1"=' title="' onclick=alert(1) x=">t</a>`,
+        "a tag that ends with a comment": `<!--<img src="a.png" alt="--><a title=" src='" name='" onclick=alert(1) '>t</a>`,
+        "a tag that ends with a <textarea>": `<textarea><img src="a.png" alt="</textarea><a title=" src='" name='" onclick=alert(1) '>t</a>`,
+        "a tag that ends with a <noscript>": `<noscript><a title="</noscript><b title=" data-inline='" name='" onclick=alert(1) '>t</b>`,
+        "scripts in a comment that are closed after it": '<!-- <script src="a.js"> --></script>',
+        "scripts with an unfinished end tag in a comment": '<!-- <script src="a.js"></script -->',
+        "images that would end a comment": "<!-- <img src='comment.png'> -->",
+        "scripts that would end a comment": '<!-- <script src="comment.js"></script> -->',
+        "an unclosed declaration": "<!x <img src='a.png'",
+        "an unclosed tag without quotes": "<a b <img src='a.png' ",
+        "tags after an unclosed comment": '<!-- <a title="<img src=\'spaces.png\'>',
+        "scripts with a nested script in a comment that isn't closed": '<script src="a.js"><!-- <script></script>'
+    };
+
+    Object.entries( unchanged ).forEach( ( [ name, content ] ) =>
+    {
+        it( `should keep ${ name }`, async () =>
+        {
+            assert.equal( await run( content ), content );
+        } );
+    } );
+
+    const changed = {
+        "should only remove the src of an image": [
+            `<img src="a.png" alt="src='" title=" onerror=alert(1) "><img src="a.png" alt="src='" title='" onerror=alert(1) '>`,
+            `<img alt="src='" title=" onerror=alert(1) " src="data:x" /><img alt="src='" title='" onerror=alert(1) ' src="data:x" />`
+        ],
+        "should only remove the inline attribute of an image": [
+            `<img src="a.png" alt="x data-inline='b" title=" onerror=alert(1) y" data-inline>`,
+            `<img alt="x data-inline='b" title=" onerror=alert(1) y" src="data:x" />`
+        ],
+        "should only remove the href and rel of a stylesheet": [
+            `<link href="a.css" rel="stylesheet" title="rel='" id=" href='x">`,
+            `<style title="rel='" id=" href='x">\na{}\n</style>`
+        ],
+        "should not use a src in another value as the url": [
+            `<img alt=" src='missing.png' " src="a.png">`,
+            `<img alt=" src='missing.png' " src="data:x" />`
+        ],
+        "should not let an attribute without a value use the url as its value": [
+            '<img src="spaces.png" alt=>',
+            '<img alt src="data:x, onerror=alert(1) y" />'
+        ],
+        "should only treat HTML white space as white space": [
+            '<img src="a.png"\u00a0onerror="alert(1)">',
+            '<img \u00a0onerror="alert(1)" src="data:x" />'
+        ],
+        "should support every kind of HTML white space": [
+            '<img\tsrc="a.png"\falt=x\ndata-inline\r\nid=y\r>',
+            '<img alt=x\n\r\nid=y src="data:x" />'
+        ],
+        "should inline tags after a < that is text": [
+            `a < b <1 <<${ img }`,
+            `a < b <1 <<${ inlinedImg }`
+        ],
+        "should keep attributes right after the tag name": [
+            '<img/alt=" onerror=alert(1) " src="a.png">',
+            '<img alt=" onerror=alert(1) " src="data:x" />'
+        ],
+        "should keep attributes of uppercase scripts": [
+            '<SCRIPT ID="a" SRC="a.js"></SCRIPT>',
+            '<script ID="a">\nvar a;\n</script>'
+        ],
+        "should remove inline attributes from any tag": [
+            `<a data-inline href="x>y">1</a><b DATA-INLINE-IGNORE='1' id=z>2</b><i data-inline=yes>3</i><u a="1"data-inline b>4</u><s data-inline="1"b>5</s>`,
+            `<a href="x>y">1</a><b id=z>2</b><i>3</i><u a="1" b>4</u><s b>5</s>`
+        ],
+        "should not join what is left of a tag into another end": [
+            "<svg / data-inline><br data-inline/><!-- <a -- data-inline> --><!-- <a --! data-inline data-inline-ignore> -->",
+            "<svg / ><br /><!-- <a -- > --><!-- <a --! > -->"
+        ],
+        "should escape every end tag in a script": [
+            '<script src="ends.js"></script>',
+            "<script>\n'<\\/script ><\\/SCRIPT/><\\/script\n>'\n</script>"
+        ],
+        "should replace a script up to an end tag with a space": [
+            `<script src="a.js"></script ><a title="</script>">t</a>`,
+            `${ inlinedScript }<a title="</script>">t</a>`
+        ],
+        "should not end a script at a nested one in a comment": [
+            `<script src="a.js"><!-- <script></script> ${ img }</script>${ img }`,
+            inlinedScript + inlinedImg
+        ],
+        "should end a script after a comment in it": [
+            `<script src="a.js"><!-- <script> --></script>${ img }<script><!--></script>${ img }`,
+            `${ inlinedScript }${ inlinedImg }<script><!--></script>${ inlinedImg }`
+        ],
+        "should inline tags in comments": [
+            `${ script }<!--[if mso]>${ img }${ script }<![endif]--><!--[if !mso]><!-->${ img }<!--<![endif]-->`,
+            `${ inlinedScript }<!--[if mso]>${ inlinedImg }${ inlinedScript }<![endif]--><!--[if !mso]><!-->${ inlinedImg }<!--<![endif]-->`
+        ],
+        "should inline tags after empty comments and other markup": [
+            `<!DOCTYPE html><?xml?><!--><!---></ x>${ img }`,
+            `<!DOCTYPE html><?xml?><!--><!---></ x>${ inlinedImg }`
+        ],
+        "should inline tags after quotes that are text": [
+            `<!-- <a title=" --><script>var s = "<a title='";</script><style>/* <a title=" */</style><title><a title="</title>it's ${ img }`,
+            `<!-- <a title=" --><script>var s = "<a title='";</script><style>/* <a title=" */</style><title><a title="</title>it's ${ inlinedImg }`
+        ],
+        "should inline images in a <noscript> with a comment": [
+            `<noscript><!-- x -->${ img }</noscript>`,
+            `<noscript><!-- x -->${ inlinedImg }</noscript>`
+        ],
+        "should read elements in SVG as markup": [
+            `<svg/><svg><title>t</title><style><a title="</style><img src='spaces.png'>"/></style></svg><style><a title="</style>${ img }`,
+            `<svg/><svg><title>t</title><style><a title="</style><img src='spaces.png'>"/></style></svg><style><a title="</style>${ inlinedImg }`
+        ]
+    };
+
+    Object.entries( changed ).forEach( ( [ name, [ fileContent, expected ] ] ) =>
+    {
+        it( name, async () =>
+        {
+            assert.equal( await run( fileContent ), expected );
+        } );
+    } );
+
+    it( "should only use real attributes to include and exclude tags", async () =>
+    {
+        assert.equal( await run( '<img src="a.png" alt="data-inline">', { images: false } ), '<img src="a.png" alt="data-inline">' );
+        assert.equal( await run( '<img src="a.png" alt="data-inline-ignore">' ), '<img alt="data-inline-ignore" src="data:x" />' );
+    } );
+
+    it( "should replace identical elements, but not copies in attribute values", async () =>
+    {
+        const copy = "<img src='a.png'>";
+        assert.equal(
+            await run( `<img src='a.png' data-inline>${ copy }<a title="${ copy }">t</a><!-- ${ copy } -->`, { images: false } ),
+            `${ inlinedImg }${ inlinedImg }<a title="${ copy }">t</a><!-- ${ inlinedImg } -->`
+        );
+        assert.equal( await run( `${ script }<script src="a.js">x</script>${ script }` ), inlinedScript.repeat( 3 ) );
+    } );
+
+    it( "should inline <use> with and without an end tag", async () =>
+    {
+        const requestResource = ( options, callback ) => callback( null, '<svg><g id="a"><path d="M0"/></g></svg>' );
+        assert.equal(
+            await run( '<use xlink:href="a.svg#a"/><use xlink:href="a.svg#a"></use><use xlink:href="#a"/><use/>', { requestResource } ),
+            '<path d="M0"></path><path d="M0"></path><use xlink:href="#a"/><use/>'
+        );
+    } );
+
+    it( "should reject when a transform fails", async () =>
+    {
+        await assert.rejects( run( script, { scriptTransform: ( content, done ) => done( new Error( "failed" ) ) } ), { message: "failed" } );
+    } );
+
+    it( "should support a pattern as the inline attribute", async () =>
+    {
+        assert.equal( await run( '<a data-(x) data-y y="data-y">1</a>', { inlineAttribute: "data-(?:\\(x\\)|y)" } ), '<a y="data-y">1</a>' );
+    } );
+
+    it( "should not slow down with the square of the length", { timeout: 10000 }, async () =>
+    {
+        const repeated = [ "<a ", '<a x="', "<!--<a b='-->", '<script src="a.js">', "<title>x</title>", "<title><textarea>", "<svg>", "<!x", "</" ];
+        await Promise.all( repeated.map( ( text ) => run( text.repeat( 100000 ) + img ) ) );
+        await run( `<!--${ '<script src="a.js">'.repeat( 100000 ) }-->` );
+        await run( `<a ${ "data-inline ".repeat( 100000 ) }>` );
+    } );
+} );
+
 describe( "css", function()
 {
     it( "should inline local urls", function( t, done )
