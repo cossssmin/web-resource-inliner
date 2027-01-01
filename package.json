@@ -3,6 +3,12 @@
     "name": "Jarrett Widman",
     "url": "https://github.com/jrit"
   },
+  "contributors": [
+    {
+      "name": "Cosmin Popovici",
+      "url": "https://github.com/cossssmin"
+    }
+  ],
   "name": "web-resource-inliner",
   "description": "Inlines img, script and link tags into the same file.",
   "version": "9.0.2",
