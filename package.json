@@ -11,7 +11,7 @@
   ],
   "name": "web-resource-inliner",
   "description": "Inlines img, script and link tags into the same file.",
-  "version": "10.1.0",
+  "version": "10.1.1",
   "keywords": [
     "inline",
     "js",
