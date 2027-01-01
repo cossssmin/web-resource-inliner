@@ -24,18 +24,15 @@ util.defaults = {
     linkTransform: undefined
 };
 
-util.attrValueExpression = "(=[\"']([^\"']+?)[\"'])?";
-
 /**
  * Replace parts of a string in a single pass. Skips null edits, and edits
  * inside a part that was already replaced.
  *
  * @param  {String} content - string to edit
  * @param  {Array} edits - { start, end, text, files } objects or null
- * @param  {Function} [mapRest] - called with each part that isn't replaced
  * @return {Object} edited content, and the files used by the edits in it
  */
-util.applyEdits = function( content, edits, mapRest = ( text ) => text )
+util.applyEdits = function( content, edits )
 {
     const files = new Set();
     let result = "";
@@ -45,13 +42,13 @@ util.applyEdits = function( content, edits, mapRest = ( text ) => text )
     {
         if( edit.start >= position )
         {
-            result += mapRest( content.slice( position, edit.start ) ) + edit.text;
+            result += content.slice( position, edit.start ) + edit.text;
             position = edit.end;
             edit.files.forEach( ( file ) => files.add( file ) );
         }
     }
 
-    return { content: result + mapRest( content.slice( position ) ), files: [ ...files ] };
+    return { content: result + content.slice( position ), files: [ ...files ] };
 };
 
 util.handleResult = function( inlined, settings, callback )
@@ -131,33 +128,6 @@ util.resolveUrl = function( base, src )
     ).href;
 
     return protocolRelative ? resolved.replace( /^https:/, "" ) : resolved;
-};
-
-util.getAttrs = function( tagMarkup, settings )
-{
-    var tag = tagMarkup.match( /^<[^\W>]*/ );
-    if( tag )
-    {
-        tag = tag[ 0 ];
-        var attrs = tagMarkup
-            .replace( /^<[^\s>]*/, "" )
-            .replace( /\/?>$/, "" )
-            .replace( new RegExp( settings.inlineAttribute + "-ignore" + util.attrValueExpression, "gi" ), "" )
-            .replace( new RegExp( settings.inlineAttribute + util.attrValueExpression, "gi" ), "" );
-
-        if( tag === "<script" || tag === "<img" )
-        {
-            return attrs
-                .replace( /(?<=[\s"'/])(?:src|language)\s*=\s*(["'])[\s\S]*?\1/gi, "" )
-                // Other types, like module, change how the browser handles the script
-                .replace( /(?<=[\s"'/])type\s*=\s*(["'])((text|application)\/(x-)?(java|ecma)script)?\1/gi, "" )
-                .trim();
-        }
-        else if( tag === "<link" )
-        {
-            return attrs.replace( /(?<=[\s"'/])(?:href|rel)\s*=\s*(["'])[\s\S]*?\1/g, "" ).trim();
-        }
-    }
 };
 
 function defaultRequestResource( requestOptions, callback )

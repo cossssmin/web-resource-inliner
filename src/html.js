@@ -3,15 +3,7 @@ import { htmlUnescape } from "escape-goat";
 import * as htmlparser from "htmlparser2";
 import inline from "./util.js";
 import { inlineCss } from "./css.js";
-
-// Quoted attribute values can contain ">", which doesn't end the tag.
-// Only one alternative can match at any position, to avoid backtracking.
-const attributes = `(?:[^<>=]|=(?!\\s*["'])|=\\s*(?:"[^"]*"|'[^']*'))*`;
-
-const scriptRegex = new RegExp( `<script\\b${ attributes }>`, "gi" );
-const linkRegex = new RegExp( `<link\\b${ attributes }>`, "g" );
-const imgRegex = new RegExp( `<img\\b${ attributes }>`, "g" );
-const useRegex = new RegExp( `<use\\b${ attributes }>(?:<\\/\\s*use>)?`, "gi" );
+import { findTags, getAttributes, removeAttributes } from "./tags.js";
 
 export default function html( options, callback )
 {
@@ -23,36 +15,44 @@ export default function html( options, callback )
 async function inlineHtml( settings, load )
 {
     const content = settings.fileContent;
-    const inlineAttributeRegex = new RegExp( settings.inlineAttribute, "i" );
-    const inlineAttributeIgnoreRegex = new RegExp( settings.inlineAttribute + "-ignore", "i" );
-    const removeAttributeRegex = new RegExp( " " + settings.inlineAttribute + "(?:-ignore)?" + inline.attrValueExpression, "gi" );
+    const inlineAttributeRegex = new RegExp( `^(?:${ settings.inlineAttribute })(?:-ignore)?$`, "i" );
+    const inlineAttributeIgnoreRegex = new RegExp( `^(?:${ settings.inlineAttribute })-ignore$`, "i" );
+    const tags = findTags( content, settings.inlineAttribute );
     const svgs = new Map();
     const edits = [];
 
-    const replaceTags = ( tagRegex, limit, replace ) =>
+    const isInlineAttribute = ( { name } ) => inlineAttributeRegex.test( name );
+    const isIgnoreAttribute = ( { name } ) => inlineAttributeIgnoreRegex.test( name );
+
+    const replaceTags = ( nameRegex, limit, replace ) =>
     {
-        for( const { 0: tag, index } of content.matchAll( tagRegex ) )
+        for( const tag of tags )
         {
-            if( !inlineAttributeIgnoreRegex.test( tag ) && ( limit || inlineAttributeRegex.test( tag ) ) )
+            if( nameRegex.test( tag.name ) && !tag.attributes.some( isIgnoreAttribute ) && ( limit || tag.attributes.some( isInlineAttribute ) ) )
             {
-                edits.push( replace( tag, index, index + tag.length ) );
+                edits.push( replaceTag( tag, replace ) );
             }
         }
     };
 
-    const openTag = ( name, tag ) =>
+    const replaceTag = async ( tag, replace ) =>
     {
-        const attrs = inline.getAttrs( tag, settings );
+        const edit = await replace( tag );
+
+        // In a comment or an element like <textarea>, what comes after its end would turn into markup
+        return edit && tag.closes && edit.text.search( tag.closes ) !== -1 ? null : edit;
+    };
+
+    const openTag = ( name, tag, isReplaced ) =>
+    {
+        const attrs = getAttributes( content, tag, ( attribute ) => isInlineAttribute( attribute ) || attribute.isQuoted && isReplaced( attribute ) );
         return `<${ name }${ attrs ? " " + attrs : "" }`;
     };
 
-    const replaceScript = async ( tag, start, tagEnd ) =>
+    const replaceScript = async ( tag ) =>
     {
-        const src = getUrl( tag, /(?<=[\s"'/])src\s*=\s*("|')([\s\S]+?)\1/i );
-        const closeRegex = /<\/script>/gi;
-        closeRegex.lastIndex = tagEnd;
-
-        if( !src || !closeRegex.test( content ) )
+        const src = getUrl( tag, /^src$/i );
+        if( !src || !tag.elementEnd )
         {
             return null;
         }
@@ -64,17 +64,17 @@ async function inlineHtml( settings, load )
         }
 
         return {
-            start,
-            end: closeRegex.lastIndex,
-            text: `${ openTag( "script", tag ) }>\n${ escapeScriptEnd( script.toString() ) }\n</script>`,
+            start: tag.start,
+            end: tag.elementEnd,
+            text: `${ openTag( "script", tag, isSourceAttribute ) }>\n${ escapeScriptEnd( script.toString() ) }\n</script>`,
             files: inline.getLocalFiles( src, settings )
         };
     };
 
-    const replaceLink = async ( tag, start, end ) =>
+    const replaceLink = async ( tag ) =>
     {
-        const src = getUrl( tag, /(?<=[\s"'/])href\s*=\s*("|')([\s\S]*?)\1/ );
-        if( !src || !/stylesheet/i.test( tag ) )
+        const src = getUrl( tag, /^href$/ );
+        if( !src || !/stylesheet/i.test( content.slice( tag.start, tag.end ) ) )
         {
             return null;
         }
@@ -95,16 +95,16 @@ async function inlineHtml( settings, load )
             .replace( /\/\*[\s]*--[\s]*>*/gm, "/* - ->" );
 
         return {
-            start,
-            end,
-            text: `${ openTag( "style", tag ) }>\n${ escaped }\n</style>`,
+            start: tag.start,
+            end: tag.end,
+            text: `${ openTag( "style", tag, ( { name } ) => /^(?:href|rel)$/.test( name ) ) }>\n${ escaped }\n</style>`,
             files: [ ...inline.getLocalFiles( src, settings ), ...css.files ]
         };
     };
 
-    const replaceImg = async ( tag, start, end ) =>
+    const replaceImg = async ( tag ) =>
     {
-        const src = getUrl( tag, /(?<=[\s"'/])src\s*=\s*("|')([\s\S]*?)\1/ );
+        const src = getUrl( tag, /^src$/ );
         const datauri = src && await load.file( src );
         if( !datauri || inline.isTooLarge( datauri, settings.images ) )
         {
@@ -115,22 +115,23 @@ async function inlineHtml( settings, load )
         const escaped = String( datauri ).replace( /"/g, "&quot;" ).replace( /</g, "&lt;" );
 
         return {
-            start,
-            end,
-            text: `${ openTag( "img", tag ) } src="${ escaped }" />`,
+            start: tag.start,
+            end: tag.end,
+            text: `${ openTag( "img", tag, isSourceAttribute ) } src="${ escaped }" />`,
             files: inline.getLocalFiles( src, settings )
         };
     };
 
-    const replaceUse = async ( tag, start, end ) =>
+    const replaceUse = async ( tag ) =>
     {
-        const href = tag.match( /\bxlink:href\s*=\s*("|')([^"'#]+)#([^"'\s]*)\1\s*\/?>/i );
+        const last = tag.attributes.at( -1 );
+        const href = last && last.isQuoted && /^xlink:href$/i.test( last.name ) && last.value.match( /^([^"'#]+)#([^"'\s]*)$/ );
         if( !href )
         {
             return null;
         }
 
-        const src = htmlUnescape( href[ 2 ] ).trim();
+        const src = htmlUnescape( href[ 1 ] ).trim();
         const svg = await load.text( src );
         if( !svg || inline.isTooLarge( svg, settings.svgs ) )
         {
@@ -142,28 +143,50 @@ async function inlineHtml( settings, load )
             svgs.set( src, htmlparser.parseDocument( svg.toString(), { xmlMode: true } ).children );
         }
 
-        const element = htmlparser.DomUtils.getElements( { id: htmlUnescape( href[ 3 ] ).trim() }, svgs.get( src ) )[ 0 ];
+        const closeRegex = /(?:<\/\s*use>)?/iy;
+        closeRegex.lastIndex = tag.end;
+        closeRegex.test( content );
+
+        const element = htmlparser.DomUtils.getElements( { id: htmlUnescape( href[ 2 ] ).trim() }, svgs.get( src ) )[ 0 ];
         return element ? {
-            start,
-            end,
+            start: tag.start,
+            end: closeRegex.lastIndex,
             text: htmlparser.DomUtils.getInnerHTML( element ),
             files: inline.getLocalFiles( src, settings )
         } : null;
     };
 
-    replaceTags( scriptRegex, settings.scripts, replaceScript );
-    replaceTags( linkRegex, settings.links, replaceLink );
-    replaceTags( imgRegex, settings.images, replaceImg );
-    replaceTags( useRegex, settings.svgs, replaceUse );
+    replaceTags( /^script$/i, settings.scripts, replaceScript );
+    replaceTags( /^link$/, settings.links, replaceLink );
+    replaceTags( /^img$/, settings.images, replaceImg );
+    replaceTags( /^use$/i, settings.svgs, replaceUse );
 
-    return inline.applyEdits( content, await Promise.all( edits ), ( text ) => text.replace( removeAttributeRegex, "" ) );
+    const replacements = await Promise.all( edits );
+
+    for( const tag of tags )
+    {
+        const removed = tag.attributes.filter( isInlineAttribute );
+        if( removed.length )
+        {
+            // Comes after the replacement of the same tag, so it only applies if there is none
+            replacements.push( { start: tag.start, end: tag.end, text: removeAttributes( content, tag, removed ), files: [] } );
+        }
+    }
+
+    return inline.applyEdits( content, replacements );
 }
 
-function getUrl( tag, urlRegex )
+function getUrl( tag, nameRegex )
 {
-    const found = tag.match( urlRegex );
-    const url = found ? htmlUnescape( found[ 2 ] ).trim() : "";
+    const found = tag.attributes.find( ( { name } ) => nameRegex.test( name ) );
+    const url = found && found.isQuoted ? htmlUnescape( found.value ).trim() : "";
     return url.startsWith( "#" ) ? "" : url;
+}
+
+function isSourceAttribute( { name, value } )
+{
+    // Other types, like module, change how the browser handles the script
+    return /^(?:src|language)$/i.test( name ) || /^type$/i.test( name ) && /^(?:(?:text|application)\/(?:x-)?(?:java|ecma)script)?$/i.test( value );
 }
 
 function transform( content, fn )
@@ -181,5 +204,5 @@ function transform( content, fn )
 
 function escapeScriptEnd( content )
 {
-    return content.replace( /<\/script>/gi, "<\\/script>" );
+    return content.replace( /<\/(?=script)/gi, "<\\/" ); // Would close the <script> tag
 }
